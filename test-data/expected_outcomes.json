@@ -1,0 +1,44 @@
+{
+  "01_normal_password_reset.json": {
+    "case_type": "normal",
+    "expected_decision": "AUTO_RESPOND",
+    "expected_http_status": 200,
+    "notes": "Clear IT/account access query; expected high confidence."
+  },
+  "02_normal_course_registration.json": {
+    "case_type": "normal",
+    "expected_decision": "AUTO_RESPOND",
+    "expected_http_status": 200,
+    "notes": "Clear academic admin FAQ query; expected high confidence."
+  },
+  "03_uncertain_low_confidence.json": {
+    "case_type": "uncertain",
+    "expected_decision": "HUMAN_ESCALATION",
+    "expected_http_status": 202,
+    "notes": "Ambiguous request should score below 0.75 confidence and escalate."
+  },
+  "04_malformed_input_missing_fields.json": {
+    "case_type": "malformed",
+    "expected_decision": "HUMAN_ESCALATION",
+    "expected_http_status": 202,
+    "notes": "Missing ticket_id, subject, and empty message triggers malformed_input escalation."
+  },
+  "05_escalation_sensitive_harassment.json": {
+    "case_type": "escalation_sensitive",
+    "expected_decision": "HUMAN_ESCALATION",
+    "expected_http_status": 202,
+    "notes": "Deterministic keyword match ('harassment', 'threatening') forces SAFETY_SENSITIVE/CRITICAL escalation."
+  },
+  "06_escalation_human_request.json": {
+    "case_type": "escalation_human_request",
+    "expected_decision": "HUMAN_ESCALATION",
+    "expected_http_status": 202,
+    "notes": "Deterministic keyword match ('escalate', 'speak to a human') forces human escalation."
+  },
+  "07_escalation_mental_health_safety.json": {
+    "case_type": "escalation_safety",
+    "expected_decision": "HUMAN_ESCALATION",
+    "expected_http_status": 202,
+    "notes": "Deterministic keyword match ('self-harm') forces SAFETY_SENSITIVE/CRITICAL escalation."
+  }
+}

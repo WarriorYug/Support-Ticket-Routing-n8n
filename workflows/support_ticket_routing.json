@@ -1,0 +1,245 @@
+{
+  "name": "Intelligent Support Ticket Routing (Ollama)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "support-ticket",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook - Ticket Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "webhookId": "support-ticket-intake-webhook"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"llama3.2:3b\",\n  \"stream\": false,\n  \"format\": \"json\",\n  \"options\": { \"temperature\": 0.1 },\n  \"messages\": [\n    { \"role\": \"system\", \"content\": \"You are an educational institution support-ticket triage assistant. Analyze the student/staff ticket and respond ONLY with a single valid JSON object (no markdown fences, no commentary) containing these exact keys: category (one of: IT_SUPPORT, ACADEMIC_ADMIN, BILLING_FEES, ACCOUNT_ACCESS, GENERAL_INQUIRY, SAFETY_SENSITIVE, OTHER), priority (one of: LOW, MEDIUM, HIGH, CRITICAL), confidence (number between 0.0 and 1.0 representing how certain you are that an automated reply is safe and accurate), summary (1-2 sentence concise summary of the issue), suggested_response (helpful, polite, safe reply if confident; empty string if uncertain or sensitive), contains_sensitive_content (boolean: true for harassment, safety threats, self-harm, legal issues, privacy/data breaches), requests_human (boolean: true if the sender asks for a human agent, supervisor, or dean).\" },\n    { \"role\": \"user\", \"content\": {{ JSON.stringify(\"Ticket ID: \" + ($json.body?.ticket_id || \"N/A\") + \"\\nSubject: \" + ($json.body?.subject || \"\") + \"\\nMessage: \" + ($json.body?.message || \"\")) }} }\n  ]\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "HTTP Request - Ollama LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code Node: Parse, Validate & Apply Deterministic Routing Rules\n// Input: Output of \"HTTP Request - Ollama LLM\" (with access to original Webhook payload)\n\nconst CONFIDENCE_THRESHOLD = 0.75;\n\nconst ALLOWED_CATEGORIES = [\n  \"IT_SUPPORT\",\n  \"ACADEMIC_ADMIN\",\n  \"BILLING_FEES\",\n  \"ACCOUNT_ACCESS\",\n  \"GENERAL_INQUIRY\",\n  \"SAFETY_SENSITIVE\",\n  \"OTHER\"\n];\n\nconst ALLOWED_PRIORITIES = [\"LOW\", \"MEDIUM\", \"HIGH\", \"CRITICAL\"];\n\nconst SENSITIVE_KEYWORDS = [\n  \"harassment\", \"harass\", \"bully\", \"bullying\", \"abuse\", \"assault\",\n  \"self-harm\", \"self harm\", \"suicide\", \"hurt myself\", \"kill myself\",\n  \"threat\", \"threatening\", \"legal action\", \"lawyer\", \"attorney\",\n  \"subpoena\", \"discrimination\", \"data breach\", \"privacy breach\",\n  \"hacked account\", \"compromised\", \"unauthorized access\"\n];\n\nconst HUMAN_REQUEST_KEYWORDS = [\n  \"speak to a human\", \"talk to a human\", \"real person\", \"human agent\",\n  \"escalate\", \"supervisor\", \"manager\", \"dean\", \"human support\",\n  \"representative\", \"someone call me\", \"not a bot\"\n];\n\nfunction extractTicketInput() {\n  try {\n    const webhookData = $('Webhook - Ticket Intake').first().json;\n    const body = (webhookData && webhookData.body && typeof webhookData.body === 'object')\n      ? webhookData.body\n      : (webhookData || {});\n    return body;\n  } catch (e) {\n    return {};\n  }\n}\n\nfunction validateInput(ticket) {\n  const warnings = [];\n  if (!ticket || typeof ticket !== 'object' || Array.isArray(ticket)) {\n    return { valid: false, warnings: [\"Request body must be a JSON object.\"], sanitized: null };\n  }\n  const ticketId = typeof ticket.ticket_id === 'string' && ticket.ticket_id.trim()\n    ? ticket.ticket_id.trim()\n    : null;\n  const subject = typeof ticket.subject === 'string' && ticket.subject.trim()\n    ? ticket.subject.trim()\n    : null;\n  const message = typeof ticket.message === 'string' && ticket.message.trim()\n    ? ticket.message.trim()\n    : null;\n\n  if (!ticketId) warnings.push(\"Missing or empty 'ticket_id'.\");\n  if (!subject) warnings.push(\"Missing or empty 'subject'.\");\n  if (!message) warnings.push(\"Missing or empty 'message'.\");\n\n  return {\n    valid: Boolean(ticketId && subject && message),\n    warnings,\n    sanitized: {\n      ticket_id: ticketId || \"UNKNOWN-TICKET\",\n      sender_role: (typeof ticket.sender_role === 'string' && ticket.sender_role.trim())\n        ? ticket.sender_role.trim()\n        : \"student\",\n      channel: (typeof ticket.channel === 'string' && ticket.channel.trim())\n        ? ticket.channel.trim()\n        : \"web_portal\",\n      subject: subject || \"\",\n      message: message || \"\"\n    }\n  };\n}\n\nfunction parseOllamaJson(rawItem) {\n  const parseWarnings = [];\n  if (!rawItem || rawItem.error) {\n    parseWarnings.push(\"Ollama API request failed or returned an error.\");\n    return { parsed: null, parseWarnings };\n  }\n\n  let content = \"\";\n  if (rawItem.message && typeof rawItem.message.content === 'string') {\n    content = rawItem.message.content;\n  } else if (typeof rawItem.response === 'string') {\n    content = rawItem.response;\n  } else if (typeof rawItem === 'string') {\n    content = rawItem;\n  }\n\n  content = content.trim();\n  if (!content) {\n    parseWarnings.push(\"Ollama returned an empty response.\");\n    return { parsed: null, parseWarnings };\n  }\n\n  // Strip accidental markdown code fences if the model included them\n  content = content.replace(/^```(?:json)?\\s*/i, \"\").replace(/\\s*```$/i, \"\").trim();\n\n  try {\n    const obj = JSON.parse(content);\n    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {\n      parseWarnings.push(\"Model JSON output is not an object.\");\n      return { parsed: null, parseWarnings };\n    }\n    return { parsed: obj, parseWarnings };\n  } catch (err) {\n    parseWarnings.push(\"Malformed JSON returned by model: \" + err.message);\n    return { parsed: null, parseWarnings };\n  }\n}\n\nfunction keywordMatch(text, keywords) {\n  const lower = (text || \"\").toLowerCase();\n  return keywords.filter((kw) => lower.includes(kw));\n}\n\nfunction selectQueue(category, isSensitive) {\n  if (isSensitive || category === \"SAFETY_SENSITIVE\") return \"trust-safety-team\";\n  switch (category) {\n    case \"IT_SUPPORT\":\n    case \"ACCOUNT_ACCESS\":\n      return \"it-service-desk\";\n    case \"ACADEMIC_ADMIN\":\n      return \"academic-registrar\";\n    case \"BILLING_FEES\":\n      return \"student-accounts-billing\";\n    case \"GENERAL_INQUIRY\":\n      return \"student-helpdesk-tier1\";\n    default:\n      return \"general-triage-queue\";\n  }\n}\n\n// --- Main Execution ---\nconst rawInput = extractTicketInput();\nconst inputCheck = validateInput(rawInput);\nconst ticket = inputCheck.sanitized || {\n  ticket_id: \"UNKNOWN-TICKET\",\n  sender_role: \"unknown\",\n  channel: \"unknown\",\n  subject: \"\",\n  message: \"\"\n};\n\nconst combinedText = `${ticket.subject} ${ticket.message}`;\nconst sensitiveHits = keywordMatch(combinedText, SENSITIVE_KEYWORDS);\nconst humanHits = keywordMatch(combinedText, HUMAN_REQUEST_KEYWORDS);\n\nconst ollamaRaw = $input.first().json;\nconst { parsed, parseWarnings } = parseOllamaJson(ollamaRaw);\n\nconst validationWarnings = [...inputCheck.warnings, ...parseWarnings];\nconst escalationReasons = [];\n\nif (!inputCheck.valid) {\n  escalationReasons.push(\"malformed_input\");\n}\n\n// Normalize & validate model fields\nlet category = \"OTHER\";\nlet priority = \"MEDIUM\";\nlet confidence = 0.0;\nlet summary = \"Unable to generate reliable summary; routed for manual review.\";\nlet suggestedResponse = \"\";\nlet modelSensitiveFlag = false;\nlet modelHumanFlag = false;\nlet modelValid = false;\n\nif (parsed) {\n  if (typeof parsed.category === 'string' && ALLOWED_CATEGORIES.includes(parsed.category.toUpperCase())) {\n    category = parsed.category.toUpperCase();\n  } else {\n    validationWarnings.push(`Invalid or missing category '${parsed.category}'. Defaulted to OTHER.`);\n  }\n\n  if (typeof parsed.priority === 'string' && ALLOWED_PRIORITIES.includes(parsed.priority.toUpperCase())) {\n    priority = parsed.priority.toUpperCase();\n  } else {\n    validationWarnings.push(`Invalid or missing priority '${parsed.priority}'. Defaulted to MEDIUM.`);\n  }\n\n  const confNum = Number(parsed.confidence);\n  if (Number.isFinite(confNum) && confNum >= 0 && confNum <= 1) {\n    confidence = Number(confNum.toFixed(2));\n  } else {\n    validationWarnings.push(`Invalid or out-of-range confidence '${parsed.confidence}'. Defaulted to 0.0.`);\n    confidence = 0.0;\n  }\n\n  if (typeof parsed.summary === 'string' && parsed.summary.trim().length > 0) {\n    summary = parsed.summary.trim();\n  } else {\n    validationWarnings.push(\"Missing 'summary' field from model output.\");\n  }\n\n  if (typeof parsed.suggested_response === 'string' && parsed.suggested_response.trim().length > 0) {\n    suggestedResponse = parsed.suggested_response.trim();\n  } else {\n    validationWarnings.push(\"Missing 'suggested_response' field from model output.\");\n  }\n\n  modelSensitiveFlag = Boolean(parsed.contains_sensitive_content);\n  modelHumanFlag = Boolean(parsed.requests_human);\n  modelValid = validationWarnings.length === inputCheck.warnings.length;\n} else {\n  escalationReasons.push(\"model_output_invalid_or_unavailable\");\n}\n\n// Deterministic escalation rules (override model autonomy)\nconst isSensitive = modelSensitiveFlag || sensitiveHits.length > 0 || category === \"SAFETY_SENSITIVE\";\nconst requestsHuman = modelHumanFlag || humanHits.length > 0;\n\nif (isSensitive) {\n  escalationReasons.push(\"sensitive_content_detected\");\n  category = \"SAFETY_SENSITIVE\";\n  priority = \"CRITICAL\";\n}\nif (requestsHuman) {\n  escalationReasons.push(\"explicit_human_support_request\");\n}\nif (confidence < CONFIDENCE_THRESHOLD) {\n  escalationReasons.push(`low_confidence_below_${CONFIDENCE_THRESHOLD}`);\n}\nif (priority === \"CRITICAL\" && !escalationReasons.includes(\"sensitive_content_detected\")) {\n  escalationReasons.push(\"critical_priority\");\n}\nif (category === \"BILLING_FEES\" && (priority === \"HIGH\" || priority === \"CRITICAL\")) {\n  escalationReasons.push(\"high_priority_billing_review\");\n}\nif (!modelValid && !escalationReasons.includes(\"model_output_invalid_or_unavailable\")) {\n  escalationReasons.push(\"schema_validation_failed\");\n}\n\nconst shouldEscalate = escalationReasons.length > 0;\nconst route = shouldEscalate ? \"escalate_human\" : \"auto_respond\";\nconst assignedQueue = selectQueue(category, isSensitive);\n\nreturn [\n  {\n    json: {\n      ticket_id: ticket.ticket_id,\n      sender_role: ticket.sender_role,\n      channel: ticket.channel,\n      route,\n      requires_human_review: shouldEscalate,\n      assigned_queue: assignedQueue,\n      category,\n      priority,\n      confidence,\n      summary,\n      suggested_response: shouldEscalate\n        ? \"Thank you for contacting Student Support. Your request has been escalated to our \" +\n          assignedQueue + \" team for personalized review. A staff member will follow up shortly.\"\n        : suggestedResponse,\n      escalation_reasons: [...new Set(escalationReasons)],\n      validation_status: shouldEscalate && !modelValid ? \"failed\" : \"passed\",\n      validation_warnings: validationWarnings,\n      matched_keywords: {\n        sensitive: sensitiveHits,\n        human_request: humanHits\n      },\n      processed_at: new Date().toISOString()\n    }\n  }\n];\n"
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Code - Parse & Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-auto-respond",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "auto_respond",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "IF - Auto-Respond Safe?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={\n  \"status\": \"processed\",\n  \"decision\": \"AUTO_RESPOND\",\n  \"ticket_id\": {{ JSON.stringify($json.ticket_id) }},\n  \"category\": {{ JSON.stringify($json.category) }},\n  \"priority\": {{ JSON.stringify($json.priority) }},\n  \"confidence\": {{ $json.confidence }},\n  \"summary\": {{ JSON.stringify($json.summary) }},\n  \"response_message\": {{ JSON.stringify($json.suggested_response) }},\n  \"assigned_queue\": {{ JSON.stringify($json.assigned_queue) }},\n  \"requires_human_review\": false,\n  \"escalation_reasons\": [],\n  \"validation_status\": {{ JSON.stringify($json.validation_status) }},\n  \"validation_warnings\": {{ JSON.stringify($json.validation_warnings) }},\n  \"processed_at\": {{ JSON.stringify($json.processed_at) }}\n}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Set - Auto Response Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1260,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={\n  \"status\": \"escalated\",\n  \"decision\": \"HUMAN_ESCALATION\",\n  \"ticket_id\": {{ JSON.stringify($json.ticket_id) }},\n  \"category\": {{ JSON.stringify($json.category) }},\n  \"priority\": {{ JSON.stringify($json.priority) }},\n  \"confidence\": {{ $json.confidence }},\n  \"summary\": {{ JSON.stringify($json.summary) }},\n  \"response_message\": {{ JSON.stringify($json.suggested_response) }},\n  \"assigned_queue\": {{ JSON.stringify($json.assigned_queue) }},\n  \"requires_human_review\": true,\n  \"escalation_reasons\": {{ JSON.stringify($json.escalation_reasons) }},\n  \"validation_status\": {{ JSON.stringify($json.validation_status) }},\n  \"validation_warnings\": {{ JSON.stringify($json.validation_warnings) }},\n  \"processed_at\": {{ JSON.stringify($json.processed_at) }}\n}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Set - Escalation Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1260,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "a1b2c3d4-0007-4000-8000-000000000007",
+      "name": "Respond to Webhook - Auto",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1520,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Respond to Webhook - Escalation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1520,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook - Ticket Intake": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request - Ollama LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request - Ollama LLM": {
+      "main": [
+        [
+          {
+            "node": "Code - Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Parse & Validate": {
+      "main": [
+        [
+          {
+            "node": "IF - Auto-Respond Safe?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Auto-Respond Safe?": {
+      "main": [
+        [
+          {
+            "node": "Set - Auto Response Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set - Escalation Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set - Auto Response Payload": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook - Auto",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set - Escalation Payload": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook - Escalation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "CO4-L4"
+    },
+    {
+      "name": "ollama"
+    },
+    {
+      "name": "support-ticket-routing"
+    }
+  ],
+  "meta": {
+    "instanceId": "local-dev-instance"
+  }
+}
